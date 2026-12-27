@@ -1,0 +1,139 @@
+rules_version = '2';
+
+// THE 10th Anniversary of Andromeda: Firestore security rules
+//
+// Public (anyone with the link): settings, villas, weekends, and the nameless tallies.
+// Private (admin and the person who submitted): votes and rsvps, which hold names.
+// Admins are the documents in /admins, which can only be added in the Firebase console.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function isOpen(flag) {
+      return !exists(/databases/$(database)/documents/settings/site)
+        || get(/databases/$(database)/documents/settings/site).data.get(flag, true) == true;
+    }
+    // Must match nameKey() in public/js/util.js
+    function nameKey(name) {
+      return name.lower().replace("[ ./'-]+", "");
+    }
+    function validName(d) {
+      return d.name is string && d.name.size() >= 2 && d.name.size() <= 60
+        && d.nameKey == nameKey(d.name) && d.nameKey.size() >= 2;
+    }
+    function validAnswer(value) {
+      return value in ['yes', 'maybe', 'no'];
+    }
+
+    // ---------- Admin list: read your own entry only, never written from the website ----------
+    match /admins/{uid} {
+      allow get: if isOwner(uid);
+      allow list, write: if false;
+    }
+
+    // ---------- Public content, managed by the admin ----------
+    match /settings/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /villas/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /weekends/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------- Weekend votes ----------
+    function validVote(d) {
+      return d.keys().hasOnly(['name', 'nameKey', 'interest', 'weekends', 'updatedAt'])
+        && d.keys().hasAll(['name', 'nameKey', 'interest', 'weekends', 'updatedAt'])
+        && validName(d)
+        && validAnswer(d.interest)
+        && d.weekends is list && d.weekends.size() <= 20
+        && (d.interest != 'no' || d.weekends.size() == 0)
+        && d.updatedAt == request.time;
+    }
+    match /votes/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isOwner(uid)
+        && isOpen('votingOpen')
+        && validVote(request.resource.data)
+        && getAfter(/databases/$(database)/documents/voteNames/$(request.resource.data.nameKey)).data.uid == uid
+        && getAfter(/databases/$(database)/documents/voteTallies/$(uid)).data.interest == request.resource.data.interest
+        && getAfter(/databases/$(database)/documents/voteTallies/$(uid)).data.weekends == request.resource.data.weekends;
+      allow delete: if isAdmin();
+    }
+    match /voteTallies/{uid} {
+      allow read: if true;
+      allow create, update: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['interest', 'weekends'])
+        && getAfter(/databases/$(database)/documents/votes/$(uid)).data.interest == request.resource.data.interest
+        && getAfter(/databases/$(database)/documents/votes/$(uid)).data.weekends == request.resource.data.weekends;
+      allow delete: if isAdmin();
+    }
+    // One entry per name, so the same name cannot be submitted from two devices.
+    match /voteNames/{key} {
+      allow get: if signedIn() && (resource == null || resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/votes/$(request.auth.uid)).data.nameKey == key;
+      allow delete: if isAdmin() || (signedIn()
+        && resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/votes/$(request.auth.uid)).data.nameKey != key);
+    }
+
+    // ---------- RSVPs ----------
+    function validRsvp(d) {
+      return d.keys().hasOnly(['name', 'nameKey', 'status', 'villa', 'comment', 'updatedAt'])
+        && d.keys().hasAll(['name', 'nameKey', 'status', 'villa', 'comment', 'updatedAt'])
+        && validName(d)
+        && validAnswer(d.status)
+        && d.villa is string && d.villa.size() <= 60
+        && d.comment is string && d.comment.size() <= 500
+        && d.updatedAt == request.time;
+    }
+    match /rsvps/{uid} {
+      allow get: if isOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isOwner(uid)
+        && isOpen('rsvpOpen')
+        && validRsvp(request.resource.data)
+        && getAfter(/databases/$(database)/documents/rsvpNames/$(request.resource.data.nameKey)).data.uid == uid
+        && getAfter(/databases/$(database)/documents/rsvpTallies/$(uid)).data.status == request.resource.data.status
+        && getAfter(/databases/$(database)/documents/rsvpTallies/$(uid)).data.villa == request.resource.data.villa;
+      allow delete: if isAdmin();
+    }
+    match /rsvpTallies/{uid} {
+      allow read: if true;
+      allow create, update: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['status', 'villa'])
+        && getAfter(/databases/$(database)/documents/rsvps/$(uid)).data.status == request.resource.data.status
+        && getAfter(/databases/$(database)/documents/rsvps/$(uid)).data.villa == request.resource.data.villa;
+      allow delete: if isAdmin();
+    }
+    match /rsvpNames/{key} {
+      allow get: if signedIn() && (resource == null || resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/rsvps/$(request.auth.uid)).data.nameKey == key;
+      allow delete: if isAdmin() || (signedIn()
+        && resource.data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/rsvps/$(request.auth.uid)).data.nameKey != key);
+    }
+  }
+}
